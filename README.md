@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="icons/icon-128.png" width="72" height="72" alt="小红书评论过滤扩展图标">
+  <img src="icons/icon-128.png" width="72" height="72" alt="简红扩展图标">
 </p>
 
-<h1 align="center">小红书评论过滤 · Jev</h1>
+<h1 align="center">简红</h1>
 
-<p align="center"><strong>刷小红书评论，少看推广引流和 @点点 请求。</strong></p>
+<p align="center"><strong>小红书评论过滤是简红的第一个功能。</strong></p>
 
-<p align="center">疑似推广会加标签，原文照常读。高分命中的评论和回复可以整串折叠，也可以直接隐藏。</p>
+<p align="center">简红可识别推广引流和 @点点 互动请求。疑似推广会加标签，原文照常读。高分命中的评论和回复可以整串折叠，也可以直接隐藏。</p>
 
 <p align="center">
   <a href="https://github.com/JDChi/jev-rednote/releases/latest"><strong>下载 Chrome 扩展</strong></a>
