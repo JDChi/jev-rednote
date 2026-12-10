@@ -63,5 +63,23 @@
       "comment": "看到有人说「@点点 多给我推荐这种」，其实我也喜欢这篇。"
     },
     "expected": { "promotion": false, "diandianRequest": false }
+  },
+  {
+    "id": "rednote-career-change-promotion",
+    "sourceNoteId": "6b0edc38000000002c026b78",
+    "state": {
+      "noteTitle": "程序员转行出路合集",
+      "comment": "双非计算机毕业即失业，一个行业一出来就是没落期，目前真的在当监控保安(考了一个消防设施操作员证)。插眼推广一下ai开发的小程序"
+    },
+    "expected": { "promotion": true, "diandianRequest": false }
+  },
+  {
+    "id": "rednote-robotics-diandian-request",
+    "sourceNoteId": "6b07fe42000000002501ee5d",
+    "state": {
+      "noteTitle": "最近智元的很多人在投简历？",
+      "comment": "@点点 我是浙江高三娃妈，一直在纠结儿子明年大学选电子信息集成电路还是机器人工程，哎呦，现在也安单了，我就选集成电路吧。给点建议。"
+    },
+    "expected": { "promotion": false, "diandianRequest": true }
   }
 ]

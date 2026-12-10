@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,9 +14,23 @@ const noteB = "/explore/222222222222222222222222";
 const site = "https://www.xiaohongshu.com";
 const recommendation = "多给我推荐这种，狠狠研究自己，只对自己好，对自己最有责任感";
 const pendingPromotion = "正在处理的推广评论";
+const pendingOnClear = "清空 Key 时仍在处理的评论";
 const subscription = "@点点 帮我订阅每日职场干货";
+const suspectedDiandian = "@点点 帮我查一下这条路线";
 const replyOnly = "点点 帮我把这个回复总结一下";
 const commentsAPI = "https://edith.xiaohongshu.com/api/sns/web/v2/comment";
+const samples = JSON.parse(await readFile(new URL("./samples.json", import.meta.url), "utf8"));
+const rednoteCases = [
+  {
+    sample: samples.find(({ id }) => id === "rednote-career-change-promotion"),
+    keep: "嵌软是嵌入式开发？好就业吗？"
+  },
+  {
+    sample: samples.find(({ id }) => id === "rednote-robotics-diandian-request"),
+    keep: "局部≠全局，大家理性看待",
+    reply: "他未来毕业工作还有好几年的时间，到那时候行业会发展更成熟些"
+  }
+];
 
 const row = (id, comment, author, reply = false, children = "") => `
   <div id="comment-${id}" class="comment-item${reply ? " comment-item-sub" : ""}">
@@ -51,6 +65,12 @@ const firstComments = `
       `<div class="reply-container">${row("nested-keep", "我也想知道原文里的路线", "小白", true)}</div>`)}
   </div>
   <div class="parent-comment">${row("suspected", "我朋友就做这个，有需要来找我", "小羊")}</div>
+  <div class="parent-comment">
+    ${row("suspected-diandian", suspectedDiandian, "访客")}
+    <div class="reply-container">
+      ${row("suspected-diandian-reply", "我也想看看这条路线", "小李", true)}
+    </div>
+  </div>
   <div class="parent-comment">
     ${row("normal", "我用了两个月，防滑还可以", "阿东")}
     <div class="reply-container">
@@ -93,18 +113,29 @@ async function launchBrowser() {
   }));
 
   // Mock Jev in the real MV3 worker. No site text or credential leaves the test browser.
-  await worker.evaluate(({ recommendation, pendingPromotion, subscription, replyOnly }) => {
-    globalThis.mock = { calls: [], active: 0, peak: 0 };
+  await worker.evaluate(({ recommendation, pendingPromotion, pendingOnClear, subscription, suspectedDiandian, replyOnly, rednoteSamples }) => {
+    globalThis.mock = { calls: [], connectionCalls: [], active: 0, peak: 0 };
     globalThis.fetch = async (url, request) => {
       const payload = JSON.parse(request.body);
       const { state, questions } = payload;
       const comments = state.comments;
       const auth = request.headers.Authorization;
-      mock.calls.push({ url, state, questions });
+      if (state.noteTitle === "连接测试") {
+        mock.connectionCalls.push({ url, state, questions, auth });
+      } else {
+        mock.calls.push({ url, state, questions });
+      }
       mock.active += 1;
       mock.peak = Math.max(mock.peak, mock.active);
       try {
-        if (comments.some(row => row.comment === pendingPromotion)) {
+        if (auth === "Bearer mock-timeout" || comments.some(row => row.comment === pendingOnClear)) {
+          await new Promise((_, reject) => {
+            request.signal.addEventListener("abort", () => {
+              if (auth !== "Bearer mock-timeout") mock.abortedOnClear = true;
+              reject(request.signal.reason);
+            }, { once: true });
+          });
+        } else if (comments.some(row => row.comment === pendingPromotion)) {
           await new Promise(resolve => { mock.finishPending = resolve; });
         } else {
           const slow = "响应超时的推广评论";
@@ -114,17 +145,27 @@ async function launchBrowser() {
         }
         if (auth === "Bearer mock-invalid") return new Response(null, { status: 401 });
         if (auth === "Bearer mock-limit") return new Response(null, { status: 429 });
+        if (auth === "Bearer mock-unavailable") return new Response(null, { status: 503 });
         if (auth === "Bearer mock-malformed") return Response.json({ answers: {} });
 
         const answers = {};
         for (const { index, comment } of comments) {
           const prefix = `comment_${index}_`;
+          const sample = rednoteSamples.find(({ state: source }) =>
+            source.noteTitle === state.noteTitle && source.comment === comment);
+          if (sample) {
+            for (const [question, expected] of Object.entries(sample.expected)) {
+              answers[prefix + question] = { type: "noul", noul: expected ? 0.80 : 0.10 };
+            }
+            continue;
+          }
           const suspected = comment === "我朋友就做这个，有需要来找我";
           // Exercise overlapping hits for both high, both suspected, and mixed scores.
           const promotion = suspected || comment === subscription ? 0.75 :
             ["加我微信领取资料", "旧笔记迟到结果", pendingPromotion, "响应超时的推广评论"].includes(comment) ? 0.95 : 0.10;
-          const diandianRequest = suspected ? 0.75 :
-            ["加我微信领取资料", "@点点 帮我总结一下", `@点点 ${recommendation}`, subscription, replyOnly]
+          const diandianRequest = suspected ? 0.75 : comment === suspectedDiandian ? 0.94 :
+            comment === subscription ? 0.95 : comment === "点点的总结里漏了一条" ? 0.74 :
+            ["加我微信领取资料", "@点点 帮我总结一下", `@点点 ${recommendation}`, replyOnly]
             .includes(comment) ? 0.97 : 0.10;
           answers[prefix + "promotion"] = { type: "noul", noul: promotion };
           answers[prefix + "diandianRequest"] = { type: "noul", noul: diandianRequest };
@@ -134,7 +175,10 @@ async function launchBrowser() {
         mock.active -= 1;
       }
     };
-  }, { recommendation, pendingPromotion, subscription, replyOnly });
+  }, {
+    recommendation, pendingPromotion, pendingOnClear, subscription, suspectedDiandian, replyOnly,
+    rednoteSamples: rednoteCases.map(({ sample }) => sample)
+  });
   return { context, worker };
 }
 
@@ -165,7 +209,8 @@ try {
           ] : [
             { id: "xhr-promo", content: "加我微信领取资料", sub_comments: [{ id: "xhr-child", content: "谢谢" }] },
             { id: "xhr-normal", content: "徒步注意安全" },
-            { id: "xhr-suspect", content: "我朋友就做这个，有需要来找我" },
+            { id: "xhr-suspect", content: "我朋友就做这个，有需要来找我",
+              sub_comments: [{ id: "xhr-suspect-child", content: "我也想了解" }] },
             ...Array.from({ length: cacheOnly ? 0 : 3 }, (_, i) => ({
               id: `xhr-keep-${i}`, content: i === 2 ? "响应超时的推广评论" : `正常评论 ${i}`
             }))
@@ -188,18 +233,23 @@ try {
   await options.setViewportSize({ width: 375, height: 760 });
   await options.goto(new URL("/options.html", worker.url()).href);
   const key = options.getByLabel("TypeSafe API Key");
-  const auto = options.getByRole("checkbox", { name: "打开笔记时自动分析评论" });
-  const hide = options.getByRole("checkbox", { name: "隐藏整条命中评论" });
+  const testConnection = options.getByRole("button", { name: "测试连接" });
+  const connectionCheck = options.locator("#connection-check");
+  const connectionFeedback = options.locator("#connection-feedback");
+  const filter = options.getByRole("slider", { name: "过滤强度" });
   const save = options.getByRole("button", { name: "保存设置" });
-  assert.equal(await auto.isChecked(), false);
-  assert.equal(await hide.isChecked(), false);
-  await auto.check();
-  await save.click();
-  await options.getByText("请输入 TypeSafe API Key 后再开启。").waitFor();
-  assert.equal(await key.getAttribute("aria-invalid"), "true");
+  const saveFilterLevel = async level => {
+    await options.locator("#filter-strength:enabled").waitFor();
+    await filter.press(level === 2 ? "End" : "Home");
+    if (level === 1) await filter.press("ArrowRight");
+    await save.click();
+  };
+  await options.locator("#filter-strength:enabled").waitFor();
+  assert.equal(await testConnection.isDisabled(), true);
+  assert.equal(await filter.getAttribute("aria-valuetext"), "不隐藏");
   assert.equal(await options.evaluate(() => document.documentElement.scrollWidth), 375);
   await options.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
-  assert.equal(await options.evaluate(() => getComputedStyle(document.documentElement).backgroundColor), "rgb(19, 30, 28)");
+  assert.equal(await options.evaluate(() => getComputedStyle(document.documentElement).backgroundColor), "rgb(29, 21, 24)");
 
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
@@ -214,13 +264,60 @@ try {
   const promoCollapse = promo.getByRole("button", { name: "收起 · 推广引流" });
   assert.equal(await promo.locator(".content").isVisible(), true);
   assert.equal(await worker.evaluate(() => mock.calls.length), 0);
-  await worker.evaluate(() => chrome.storage.local.set({ settings: { apiKey: "mock-valid", enabled: true } }));
-  await options.reload();
-  await options.locator("#enabled:checked").waitFor();
-  assert.equal(await hide.isChecked(), false);
+
+  const beforeProbe = await worker.evaluate(() => chrome.storage.local.get(["settings", "commentScoreCache"]));
+  const connectionCases = [
+    ["mock-invalid", "API Key 无效或没有调用权限。"],
+    ["mock-limit", "TypeSafe 暂时限流，请稍后重试。"],
+    ["mock-unavailable", "暂时无法连接 TypeSafe，请重试。"],
+    ["mock-malformed", "Jev 返回了无法读取的响应。"],
+    ["mock-timeout", "连接测试超时，请重试。"],
+    ["mock-draft-valid", null]
+  ];
+  for (const [draft, message] of connectionCases) {
+    await key.fill(` ${draft} `);
+    assert.equal(await connectionFeedback.textContent(), "");
+    await testConnection.click();
+    if (draft === "mock-timeout") {
+      const testingButton = options.getByRole("button", { name: "测试中…", exact: true });
+      await testingButton.waitFor();
+      assert.equal(await testingButton.isDisabled(), true);
+      assert.equal(await connectionFeedback.textContent(), "");
+      assert.equal(await save.isEnabled(), true);
+    }
+    if (message) {
+      await connectionFeedback.filter({ hasText: message }).waitFor({ timeout: 15000 });
+      assert.equal(await connectionCheck.isVisible(), false);
+    } else {
+      await connectionCheck.waitFor();
+      assert.equal(await connectionFeedback.textContent(), "连接成功");
+      assert.equal(await connectionFeedback.getAttribute("class"), "visually-hidden");
+    }
+  }
+  const connectionRequests = await worker.evaluate(() => mock.connectionCalls);
+  assert.deepEqual(connectionRequests.map(({ auth }) => auth), connectionCases.map(([draft]) => `Bearer ${draft}`));
+  for (const { state } of connectionRequests) {
+    assert.deepEqual(state, { noteTitle: "连接测试", comments: [{ index: 0, comment: "今天天气很好。" }] });
+  }
+  assert.deepEqual(await worker.evaluate(() => chrome.storage.local.get(["settings", "commentScoreCache"])), beforeProbe);
+  assert.equal(await worker.evaluate(() => mock.calls.length), 0, "a connection test should not enable comment analysis");
+  assert.equal(await promo.locator(".content").isVisible(), true);
+
+  await key.fill("mock-valid");
+  assert.equal(await connectionFeedback.textContent(), "");
+  assert.equal(await connectionCheck.isVisible(), false);
+  await save.click();
+  await options.getByText("已保存，自动分析已开启。").waitFor();
+  assert.deepEqual(await worker.evaluate(async () => (await chrome.storage.local.get("settings")).settings),
+    { apiKey: "mock-valid", filterMode: "fold" });
+  assert.equal(await filter.inputValue(), "0");
   await promoFold.waitFor();
   const suspected = page.locator("#comment-suspected");
+  const suspectDiandian = page.locator("#comment-suspected-diandian");
+  const suspectDiandianReply = page.locator("#comment-suspected-diandian-reply");
+  const suspectDiandianLabel = suspectDiandian.getByText("疑似点点互动请求", { exact: true });
   await suspected.getByText("疑似推广", { exact: true }).waitFor();
+  await suspectDiandianLabel.waitFor();
   const treatmentSelector = ".jev-rednote-toggle, .jev-rednote-label";
   assert.equal(await promo.locator(treatmentSelector).count(), 1);
   assert.equal(await suspected.locator(treatmentSelector).count(), 1);
@@ -283,12 +380,15 @@ try {
   await page.getByText("疑似推广", { exact: true }).waitFor();
   assert.equal(await worker.evaluate(() => mock.calls.length), calls.length);
 
+  await key.fill("mock-limit");
+  await testConnection.click();
+  await connectionFeedback.filter({ hasText: "TypeSafe 暂时限流" }).waitFor();
+  await key.fill("mock-valid");
   await page.locator(".list-container").evaluate((el, html) => { el.insertAdjacentHTML("beforeend", html); },
     row("pending", pendingPromotion, "访客"));
   await waitForRequest(pendingPromotion);
   const callsBeforeModeChange = await worker.evaluate(() => mock.calls.length);
-  await hide.check();
-  await save.click();
+  await saveFilterLevel(1);
   await promo.waitFor({ state: "hidden" });
   await page.locator("#standalone-thread").waitFor({ state: "hidden" });
   assert.equal(await promo.locator(".jev-rednote-toggle").count(), 0);
@@ -302,6 +402,8 @@ try {
   assert.equal(await page.locator("#comment-only-match").isVisible(), true);
   assert.equal(await page.locator("#comment-only-keep").isVisible(), true);
   assert.equal(await page.getByText("疑似推广", { exact: true }).isVisible(), true);
+  assert.equal(await suspectDiandianLabel.isVisible(), true);
+  assert.equal(await suspectDiandianReply.isVisible(), true);
   assert.ok(logs.some(line => line.includes("当前笔记整条隐藏 4 条评论。")));
 
   const hiddenReplyText = "我周末也想试试这条路线";
@@ -325,10 +427,21 @@ try {
   assert.ok(logs.some(line => line.includes("分析完成 · 隐藏 ·")));
   assert.ok(logs.some(line => line.includes("当前笔记整条隐藏 5 条评论。")));
 
+  await saveFilterLevel(2);
+  await suspected.waitFor({ state: "hidden" });
+  await suspectDiandian.waitFor({ state: "hidden" });
+  assert.equal(await suspectDiandianReply.isVisible(), false);
+  assert.equal(await page.locator("#comment-mention .content").isVisible(), true);
+  assert.equal(await worker.evaluate(() => mock.calls.length), callsBeforeModeChange);
+
   await options.reload();
-  await options.locator("#hide-matched-comments:checked").waitFor();
-  await hide.uncheck();
-  await save.click();
+  await options.locator('#filter-strength[aria-valuetext="隐藏含疑似"]').waitFor();
+  await saveFilterLevel(1);
+  await suspectDiandianLabel.waitFor();
+  assert.equal(await suspectDiandianReply.isVisible(), true);
+  assert.equal(await promo.isVisible(), false);
+
+  await saveFilterLevel(0);
   await promoFold.waitFor();
   assert.equal(await page.locator("#comment-parent").isVisible(), false);
   assert.equal(await page.locator("#standalone-thread").isVisible(), true);
@@ -361,8 +474,7 @@ try {
   assert.equal(await worker.evaluate(() => mock.calls.length), callsBeforeSwitch + 1);
 
   // A note overlay can also appear without a note ID in the URL.
-  await hide.check();
-  await save.click();
+  await saveFilterLevel(1);
   await page.goto(site + "/explore");
   await page.locator("main").evaluate((el, html) => {
     el.insertAdjacentHTML("afterend", `<div class="note-detail-mask">${html}</div>`);
@@ -372,20 +484,30 @@ try {
   assert.equal(await page.locator("#comment-overlay > .content").isVisible(), false);
   assert.equal(await page.locator("#comment-overlay-reply").isVisible(), false);
 
-  await auto.uncheck();
+  await page.locator(".list-container").evaluate((el, html) => { el.insertAdjacentHTML("beforeend", html); },
+    row("pending-clear", pendingOnClear, "访客"));
+  await waitForRequest(pendingOnClear);
+  await key.fill("");
   await save.click();
+  await options.getByText("已保存，自动分析已关闭。").waitFor();
   await page.locator("#comment-overlay > .content").waitFor();
   assert.equal(await page.locator("#comment-overlay-reply").isVisible(), true);
   assert.equal(await page.locator(".jev-rednote-toggle, .jev-rednote-hidden").count(), 0);
+  await waitForRequest(pendingOnClear, true);
+  assert.equal(await worker.evaluate(() => mock.abortedOnClear), true);
+  const canceledRow = page.locator("#comment-pending-clear > .content");
+  assert.equal(await canceledRow.isVisible(), true);
+  assert.deepEqual(await worker.evaluate(async () => (await chrome.storage.local.get("settings")).settings),
+    { apiKey: "", filterMode: "hide-high" });
+  await page.locator("#comment-pending-clear").evaluate(el => el.remove());
 
   for (const [apiKey, message] of [
-    ["", "请在扩展设置中填写 TypeSafe API Key。"],
     ["mock-invalid", "TypeSafe 拒绝了请求。"],
     ["mock-limit", "TypeSafe 暂时限流"],
     ["mock-malformed", "Jev 返回了无法读取的结果"]
   ]) {
     await worker.evaluate(key => chrome.storage.local.set({
-      settings: { apiKey: key, enabled: true, hideMatchedComments: true }
+      settings: { apiKey: key, hideMatchedComments: true }
     }), apiKey);
     await page.getByRole("status").filter({ hasText: message }).waitFor();
     assert.equal(await page.getByRole("status").count(), 1);
@@ -400,7 +522,7 @@ try {
     if (message.text().includes("评论响应 ·")) responseLogs.push(message.text());
   });
   await worker.evaluate(() => chrome.storage.local.set({
-    settings: { apiKey: "mock-valid", enabled: true, hideMatchedComments: true }
+    settings: { apiKey: "mock-valid", hideMatchedComments: true }
   }));
   await page.getByRole("status").waitFor({ state: "detached" });
   await worker.evaluate(async () => {
@@ -469,9 +591,15 @@ try {
   assert.ok(responseLogs.some(line => line.includes("判断完成 5/6 条")));
 
   await options.reload();
-  await hide.uncheck();
-  await save.click();
+  await options.locator('#filter-strength[aria-valuetext="隐藏高分"]').waitFor();
+  await saveFilterLevel(2);
+  await page.locator("#comment-xhr-suspect").waitFor({ state: "hidden" });
+  assert.equal(await page.locator("#comment-xhr-suspect-child").isVisible(), false);
+  assert.equal(await worker.evaluate(() => mock.calls.length), beforeXHR + 3);
+  await saveFilterLevel(0);
   await page.locator("#comment-xhr-promo").getByRole("button", { name: "已折叠 · 推广引流 · 展开" }).waitFor();
+  await page.locator("#comment-xhr-suspect").getByText("疑似推广", { exact: true }).waitFor();
+  assert.equal(await page.locator("#comment-xhr-suspect-child").isVisible(), true);
   assert.equal(await page.locator(".jev-rednote-hidden").count(), 0);
   const folded = await renderXHR(`${commentsAPI}/page?${query}&folded=1`);
   assert.equal(folded.visible["xhr-folded"], true);
@@ -479,8 +607,7 @@ try {
   assert.equal(folded.foldedBodyVisible, false);
   assert.equal(folded.foldedChildVisible, false);
   assert.ok(responseLogs.some(line => line.includes("判断完成 1/1 条")));
-  await hide.check();
-  await save.click();
+  await saveFilterLevel(1);
   await page.locator("#comment-xhr-promo").waitFor({ state: "hidden" });
   assert.equal(await worker.evaluate(() => mock.calls.length), beforeXHR + 4);
 
@@ -625,11 +752,14 @@ try {
   assert.equal(mixedCalls.length, 1);
   assert.deepEqual(mixedCalls[0].state.comments.map(row => row.comment), ["响应超时的推广评论"]);
 
-  // Seed an expired record in storage and start a new browser process with the same profile.
+  // Restart with a legacy Key and a disabled switch, plus an expired score to prune.
   await worker.evaluate(async key => {
     const { commentScoreCache } = await chrome.storage.local.get("commentScoreCache");
     commentScoreCache.entries[key].expiresAt = Date.now() - 1;
-    await chrome.storage.local.set({ commentScoreCache });
+    await chrome.storage.local.set({
+      commentScoreCache,
+      settings: { apiKey: "mock-valid", enabled: false, hideMatchedComments: true }
+    });
   }, expiredKey);
   await context.close();
   const restarted = await launchBrowser();
@@ -653,7 +783,8 @@ try {
 
   const restartedOptions = await context.newPage();
   await restartedOptions.goto(new URL("/options.html", restarted.worker.url()).href);
-  await restartedOptions.getByRole("checkbox", { name: "隐藏整条命中评论" }).uncheck();
+  await restartedOptions.locator('#filter-strength[aria-valuetext="隐藏高分"]').waitFor();
+  await restartedOptions.getByRole("slider", { name: "过滤强度" }).press("Home");
   await restartedOptions.getByRole("button", { name: "保存设置" }).click();
   await reopened.locator("#comment-xhr-promo").getByRole("button", { name: "已折叠 · 推广引流 · 展开" }).waitFor();
   assert.equal(await restarted.worker.evaluate(() => mock.calls.length), 0, "display settings should reuse the same scores");
@@ -670,6 +801,35 @@ try {
     row("xhr-folded", "加我微信领取资料", "访客"));
   await reopened.locator("#comment-xhr-folded").getByRole("button", { name: "已折叠 · 推广引流 · 展开" }).waitFor();
   assert.equal(await restarted.worker.evaluate(() => mock.calls.length), 1, "expired scores should be analyzed again");
+
+  // Replay the supplied notes locally, keeping their titles and comment text unchanged.
+  const casePages = [];
+  for (const { sample, keep, reply } of rednoteCases) {
+    const { sourceNoteId, state: { noteTitle, comment }, expected } = sample;
+    const url = `${site}/explore/${sourceNoteId}`;
+    const casePage = await context.newPage();
+    const replies = reply ? `<div class="reply-container">${row("case-reply", reply, "访客", true)}</div>` : "";
+    const html = panel(noteTitle, `
+      <div class="parent-comment" id="case-thread">${row("case-match", comment, "访客")}${replies}</div>
+      <div class="parent-comment">${row("case-keep", keep, "访客")}</div>
+    `);
+    await casePage.route(url, route => route.fulfill({ contentType: "text/html; charset=utf-8", body: html }));
+    await casePage.goto(url);
+    const marker = expected.promotion ? "疑似推广" : "疑似点点互动请求";
+    await casePage.locator("#case-thread").getByText(marker, { exact: true }).waitFor({ timeout: 5000 });
+    if (reply) assert.equal(await casePage.locator("#comment-case-reply").isVisible(), true, sample.id);
+    casePages.push({ casePage, reply, id: sample.id });
+  }
+  const callsBeforeHidingCases = await restarted.worker.evaluate(() => mock.calls.length);
+  await restartedOptions.getByRole("slider", { name: "过滤强度" }).press("End");
+  await restartedOptions.getByRole("button", { name: "保存设置" }).click();
+  for (const { casePage, reply, id } of casePages) {
+    await casePage.locator("#case-thread.jev-rednote-hidden").waitFor({ state: "attached", timeout: 5000 });
+    assert.equal(await casePage.locator("#comment-case-match").isVisible(), false, id);
+    if (reply) assert.equal(await casePage.locator("#comment-case-reply").isVisible(), false, id);
+    assert.equal(await casePage.locator("#comment-case-keep").isVisible(), true, id);
+  }
+  assert.equal(await restarted.worker.evaluate(() => mock.calls.length), callsBeforeHidingCases);
   console.log("Chrome MV3 smoke test passed (isolated profile, mocked Jev).");
 } finally {
   await context?.close();

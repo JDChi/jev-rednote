@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "简红",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "简红目前支持小红书网页版评论过滤，可识别推广引流和 @点点 互动请求。",
   "minimum_chrome_version": "103",
   "icons": {

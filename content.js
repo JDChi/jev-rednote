@@ -13,7 +13,6 @@
     { key: "diandianRequest", threshold: 0.75, folded: false, reason: "疑似点点互动请求" }
   ];
   const ERRORS = {
-    "missing-key": "请在扩展设置中填写 TypeSafe API Key。",
     auth: "TypeSafe 拒绝了请求。请检查扩展设置中的 API Key。",
     limited: "TypeSafe 暂时限流，未分析的评论保持原样。",
     timeout: "部分评论分析超时，原文已保留。",
@@ -36,8 +35,7 @@
   let bodyId = 0;
   let port;
   let enabled = false;
-  let configured = false;
-  let hideMatchedComments = false;
+  let filterMode = "fold";
   let connected = false;
   let hasScanned = false;
   let lastHiddenCount;
@@ -133,7 +131,7 @@
   }
 
   function updatePagination(list, rows) {
-    if (!hideMatchedComments || hasMore === false) {
+    if (filterMode === "fold" || hasMore === false) {
       clearPagination();
       return;
     }
@@ -197,7 +195,7 @@
   }
 
   function reportHiddenCount() {
-    const tracking = enabled && hideMatchedComments;
+    const tracking = enabled && filterMode !== "fold";
     if (!tracking && lastHiddenCount === undefined) return;
 
     let count = 0;
@@ -217,10 +215,12 @@
   function applyTreatment(row, entry) {
     const { body } = row;
     const { decision } = entry;
-    const hiddenTarget = decision?.folded && hideMatchedComments ? row.thread : null;
-    const foldedThread = decision?.folded && !hideMatchedComments ? row.thread : null;
+    const shouldHide = decision?.reason && (filterMode === "hide-suspected" ||
+      (filterMode === "hide-high" && decision.folded));
+    const hiddenTarget = shouldHide ? row.thread : null;
+    const foldedThread = decision?.folded && !hiddenTarget ? row.thread : null;
     if (decision) {
-      const action = decision.folded ? (hiddenTarget ? "隐藏" : "折叠") : decision.reason ? "标记" : "保留";
+      const action = hiddenTarget ? "隐藏" : foldedThread ? "折叠" : decision.reason ? "标记" : "保留";
       logTreatment(entry, action);
     }
     const previous = rendered.get(body);
@@ -277,7 +277,7 @@
   }
 
   function showStatus(list) {
-    const message = configured ? ERRORS[errorCode] : ERRORS["missing-key"];
+    const message = ERRORS[errorCode];
     if (!message) return;
     if (!status) {
       status = document.createElement("p");
@@ -328,7 +328,7 @@
         entry = { id: entry?.id ?? ++requestId, comment: row.comment, decision, prepared: result };
         entries.set(row.key, entry);
       }
-      if (queueNew && !entry && connected && configured) {
+      if (queueNew && !entry && connected) {
         entry = { id: ++requestId, comment: row.comment };
         entries.set(row.key, entry);
         requests.set(entry.id, entry);
@@ -362,18 +362,15 @@
   function onSettings(message) {
     const firstMessage = !connected;
     connected = true;
-    hideMatchedComments = message.hideMatchedComments === true;
+    filterMode = message.filterMode ?? "fold";
     // A display-only change must not send a view message, which cancels queued requests.
     if (!firstMessage && !message.reset) {
       scheduleScan();
       return;
     }
     enabled = message.enabled;
-    configured = message.configured;
     if (!enabled) {
       console.info(LOG_PREFIX, "自动分析已关闭。");
-    } else if (!configured) {
-      console.warn(LOG_PREFIX, ERRORS["missing-key"]);
     } else {
       console.info(LOG_PREFIX, "自动分析已开启，正在等待笔记评论。");
     }

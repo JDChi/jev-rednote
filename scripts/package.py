@@ -14,6 +14,7 @@ EXTENSION_FILES = (
     "jev.js",
     "score-cache.js",
     "comments.js",
+    "filter-settings.js",
     "content.js",
     "content.css",
     "options.html",

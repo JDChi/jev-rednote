@@ -1,19 +1,30 @@
 import { analyzeComments, commentState } from "./jev.js";
 import { isRedNotePage, manageCommentResponses } from "./comment-responses.js";
 import { createScoreCache, scoreCacheKey } from "./score-cache.js";
+import { getFilterMode } from "./filter-settings.js";
 
 const MAX_CONCURRENT = 3;
+const CONNECTION_TEST_TIMEOUT_MS = 12000;
+const CONNECTION_TEST_SAMPLE = { noteTitle: "连接测试", comment: "今天天气很好。" };
 const clients = new Set();
 const active = new Set();
 let queue = [];
-let settings = {};
+let settings = { apiKey: "", filterMode: "fold" };
 let authFailed = false;
 let limitedUntil = 0;
 let deliveryId = 0;
 
+function readSettings(value = {}) {
+  return {
+    apiKey: typeof value.apiKey === "string" ? value.apiKey.trim() : "",
+    filterMode: getFilterMode(value)
+  };
+}
+
 const ready = (async () => {
   await chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
-  ({ settings = {} } = await chrome.storage.local.get("settings"));
+  const { settings: saved } = await chrome.storage.local.get("settings");
+  settings = readSettings(saved ?? {});
 })();
 const scoreCache = ready.then(() => createScoreCache(chrome.storage.local));
 
@@ -31,9 +42,8 @@ function send(client, message) {
 function sendSettings(client, reset = false) {
   send(client, {
     type: "settings",
-    enabled: settings.enabled === true,
-    configured: Boolean(settings.apiKey),
-    hideMatchedComments: settings.hideMatchedComments === true,
+    enabled: Boolean(settings.apiKey),
+    filterMode: settings.filterMode,
     reset
   });
 }
@@ -55,9 +65,9 @@ function disconnect(client) {
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local" || !changes.settings) return;
   void ready.then(() => {
-    const updated = changes.settings.newValue ?? {};
-    const reset = settings.enabled !== updated.enabled || settings.apiKey !== updated.apiKey;
-    const displayChanged = (settings.hideMatchedComments === true) !== (updated.hideMatchedComments === true);
+    const updated = readSettings(changes.settings.newValue ?? {});
+    const reset = settings.apiKey !== updated.apiKey;
+    const displayChanged = settings.filterMode !== updated.filterMode;
     if (!reset && !displayChanged) return;
     settings = updated;
     if (reset) {
@@ -76,24 +86,23 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 function serviceError() {
-  if (!settings.enabled) return "canceled";
-  if (!settings.apiKey) return "missing-key";
+  if (!settings.apiKey) return "canceled";
   if (authFailed) return "auth";
   if (Date.now() < limitedUntil) return "limited";
   return null;
 }
 
 function useResponses(client) {
-  return clients.has(client) && settings.enabled === true && Boolean(settings.apiKey);
+  return clients.has(client) && Boolean(settings.apiKey);
 }
 
-function enqueue(analyze, signal, urgent = false) {
+function enqueue(analyze, signal, { urgent = false, connectionTest = false } = {}) {
   return new Promise(resolve => {
     if (signal.aborted) {
       resolve({ error: "canceled" });
       return;
     }
-    const job = { analyze, signal, urgent, enqueuedAt: performance.now() };
+    const job = { analyze, signal, urgent, connectionTest, enqueuedAt: performance.now() };
     const cancel = () => {
       queue = queue.filter(queued => queued !== job);
       resolve({ error: "canceled" });
@@ -123,9 +132,11 @@ async function run(job) {
       console.info("[Jev 评论过滤]", `Jev 批次 · 排队 ${queuedMs}ms · 请求 ${requestMs}ms · ${result.error ?? "完成"}`);
     }
     if (job.signal.aborted) return;
-    if (result.error === "auth") authFailed = true;
-    if (result.error === "limited") {
-      limitedUntil = Math.max(limitedUntil, Date.now() + result.retryAfterMs);
+    if (!job.connectionTest) {
+      if (result.error === "auth") authFailed = true;
+      if (result.error === "limited") {
+        limitedUntil = Math.max(limitedUntil, Date.now() + result.retryAfterMs);
+      }
     }
     const { retryAfterMs, ...reply } = result;
     job.finish(reply);
@@ -140,7 +151,7 @@ async function run(job) {
 function drain() {
   while (queue.length && active.size < MAX_CONCURRENT) {
     const job = queue.shift();
-    const error = serviceError();
+    const error = job.connectionTest ? null : serviceError();
     if (error) {
       job.finish({ error });
       continue;
@@ -149,6 +160,26 @@ function drain() {
     void run(job);
   }
 }
+
+async function testConnection(apiKey) {
+  const signal = AbortSignal.timeout(CONNECTION_TEST_TIMEOUT_MS);
+  const result = await enqueue(() => analyzeComments(apiKey, [CONNECTION_TEST_SAMPLE], signal), signal, {
+    connectionTest: true
+  });
+  return { error: signal.aborted ? "timeout" : result.error ?? null };
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type !== "test-connection" || sender.id !== chrome.runtime.id ||
+      sender.url !== chrome.runtime.getURL("options.html")) return;
+  const apiKey = typeof message.apiKey === "string" ? message.apiKey.trim() : "";
+  if (!apiKey) {
+    sendResponse({ error: "missing-key" });
+    return;
+  }
+  void testConnection(apiKey).then(sendResponse, () => sendResponse({ error: "unavailable" }));
+  return true;
+});
 
 async function analyzeFreshRows(noteId, rows, signal, deadline, urgent) {
   const startedAt = performance.now();
@@ -172,7 +203,7 @@ async function analyzeFreshRows(noteId, rows, signal, deadline, urgent) {
     const result = enqueue(apiKey => {
       const timeout = deadline === undefined ? undefined : deadline - Date.now();
       return timeout <= 0 ? { error: "timeout" } : analyzeComments(apiKey, batch.map(row => row.state), signal, timeout);
-    }, signal, urgent).then(reply => {
+    }, signal, { urgent }).then(reply => {
       if (signal.aborted) return { error: "canceled" };
       if (deadline <= Date.now()) return { error: "timeout" };
       if (reply.scores) {

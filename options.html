@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>简红设置</title>
     <link rel="stylesheet" href="options.css">
-    <script src="options.js" defer></script>
+    <script type="module" src="options.js"></script>
   </head>
   <body>
     <main>
@@ -14,24 +14,29 @@
       <form id="settings">
         <div class="field">
           <label for="api-key">TypeSafe API Key</label>
-          <input id="api-key" type="password" spellcheck="false" autocapitalize="off"
-                 aria-describedby="key-help feedback" disabled>
-          <p id="key-help">Key 保存在这台电脑的扩展设置中。<a href="https://console.typesafe.ai/settings/keys"
-             target="_blank" rel="noopener">在 TypeSafe 创建 Key</a></p>
+          <div class="key-entry">
+            <input id="api-key" type="password" spellcheck="false" autocapitalize="off"
+                   aria-describedby="key-help connection-feedback" disabled>
+            <button id="test-connection" class="secondary" type="button" disabled>
+              <span id="test-connection-label">测试连接</span><span id="connection-check" aria-hidden="true" hidden>✓</span>
+            </button>
+          </div>
+          <div>
+            <p id="key-help">Key 保存在这台电脑的扩展设置中。<a href="https://console.typesafe.ai/settings/keys"
+               target="_blank" rel="noopener">在 TypeSafe 创建 Key</a></p>
+            <p id="connection-feedback" role="status"></p>
+          </div>
         </div>
         <div class="field">
-          <label class="checkbox">
-            <input id="enabled" type="checkbox" aria-describedby="sharing" disabled>
-            打开笔记时自动分析评论
-          </label>
-          <p id="sharing">开启后，扩展会将主评论正文和笔记标题发送给 TypeSafe，调用会计入你的 API 用量。Chrome 会在小红书标签页显示调试提示。评论响应最多额外等待约 2 秒，尚未判完的会显示原文。</p>
-        </div>
-        <div class="field">
-          <label class="checkbox">
-            <input id="hide-matched-comments" type="checkbox" aria-describedby="hide-help" disabled>
-            隐藏整条命中评论
-          </label>
-          <p id="hide-help">高分命中的主评论和整串回复会一起隐藏。</p>
+          <label for="filter-strength">过滤强度</label>
+          <input id="filter-strength" type="range" min="0" max="2" step="1" value="0"
+                 aria-describedby="filter-help" disabled>
+          <div class="filter-levels" aria-hidden="true">
+            <span>不隐藏</span>
+            <span>隐藏高分</span>
+            <span>隐藏含疑似</span>
+          </div>
+          <p id="filter-help"></p>
         </div>
         <div class="actions">
           <button type="submit" disabled>保存设置</button>
